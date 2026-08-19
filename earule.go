@@ -13,6 +13,14 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
+// MFIResult holds the MFI value for a specific date
+type MFIResult struct {
+	Date         time.Time
+	MFI          float64
+	TypicalPrice float64
+	MoneyFlow    float64
+}
+
 func main() {
 	var lookback, pro int
 	var tup, tlow float64
@@ -79,9 +87,10 @@ func main() {
 func buildPeriods(hist []mylib2.StockEodDataHistoricalRecFmp, lookback int, pro int, slopeFlag string, tup float64, tlow float64, periodSize int) {
 	var startPos, endPos, trailingReturnPos int
 	var insertArray []interface{}
-
+	var haveMFI bool = true
 	var pList []mylib2.MadPeriodRec
 
+	mfiMap := make(map[int]MFIResult)
 	histMap := make(map[int]mylib2.StockEodDataHistoricalRecFmp)
 
 	for i, rec := range hist {
@@ -92,7 +101,14 @@ func buildPeriods(hist []mylib2.StockEodDataHistoricalRecFmp, lookback int, pro 
 		// the first starting point will be 20 days back from the latest date (curent date) therefore from the end of the hist array
 		startPos = len(hist) - pro
 	}
-
+	MFIData, err := CalculateMFI(hist[0].Underlying, hist)
+	if err != nil {
+		haveMFI = false
+	} else {
+		for i, mfirec := range MFIData {
+			mfiMap[i] = mfirec
+		}
+	}
 	for i := startPos; i > 5000; i-- {
 		var madPeriod mylib2.MadPeriodRec
 
@@ -114,6 +130,28 @@ func buildPeriods(hist []mylib2.StockEodDataHistoricalRecFmp, lookback int, pro 
 		madPeriod.Symbol = sRec.Underlying
 		madPeriod.StartPrice = sRec.AdjClose
 		madPeriod.EndPrice = eRec.AdjClose
+		filter := bson.D{{Key: "underlying", Value: madPeriod.Symbol}, {Key: "datadate", Value: madPeriod.PeriodStart}}
+		shist, ok := mylib2.GetStockHistoryData(filter)
+		if ok {
+			madPeriod.IV365RankStart = shist[0].IVPercentile365
+			if madPeriod.IV365RankStart < 0.25 {
+				madPeriod.IVQuartileStart = 1
+			} else if madPeriod.IV365RankStart < 0.5 {
+				madPeriod.IVQuartileStart = 2
+			} else if madPeriod.IV365RankStart < 0.75 {
+				madPeriod.IVQuartileStart = 3
+			} else {
+				madPeriod.IVQuartileStart = 4
+			}
+		}
+		filter = bson.D{{Key: "underlying", Value: madPeriod.Symbol}, {Key: "datadate", Value: madPeriod.PeriodEnd}}
+		shist, ok = mylib2.GetStockHistoryData(filter)
+		if ok {
+			madPeriod.IV365RankEnd = shist[0].IVPercentile365
+		}
+		if madPeriod.IV365RankStart > 0 {
+			madPeriod.IV365RankChangePct = (madPeriod.IV365RankEnd - madPeriod.IV365RankStart) / madPeriod.IV365RankStart
+		}
 		if eRec.AdjClose > 0 {
 			madPeriod.TrailingReturn = (madPeriod.EndPrice - madPeriod.TrailingReturnPrice) / madPeriod.TrailingReturnPrice
 		}
@@ -122,10 +160,16 @@ func buildPeriods(hist []mylib2.StockEodDataHistoricalRecFmp, lookback int, pro 
 		madPeriod.ProspectiveDate = proRec.Datadate
 		madPeriod.ProspectiveReturn = (madPeriod.ProspectivePrice - madPeriod.EndPrice) / madPeriod.EndPrice
 		if madPeriod.TrailingReturn >= tlow && madPeriod.TrailingReturn <= tup {
-			madPeriod.MadSum, madPeriod.Slope, madPeriod.RetStd = calcMadSum(hist[endPos:i+1], madPeriod.PeriodNum)
-			pList = append(pList, madPeriod)
-		}
+			madPeriod.MadSum, madPeriod.Slope, madPeriod.RetStd = calcMadSum(hist[endPos : i+1])
+			if haveMFI {
+				madPeriod.MFI = mfiMap[i].MFI
+				madPeriod.MoneyFlow = mfiMap[i].MoneyFlow
+			}
+			if madPeriod.MadSum < 10000 { // exclude large outliers
+				pList = append(pList, madPeriod)
+			}
 
+		}
 	}
 	for _, pRec := range pList {
 		if (pRec.Slope < 0 && slopeFlag == "N") || (pRec.Slope > 0 && slopeFlag == "P") || (slopeFlag == "B") {
@@ -135,7 +179,7 @@ func buildPeriods(hist []mylib2.StockEodDataHistoricalRecFmp, lookback int, pro 
 	mylib2.InsertManyGeneric(insertArray, "madperiods")
 }
 
-func calcMadSum(thisSlice []mylib2.StockEodDataHistoricalRecFmp, period int) (float64, float64, float64) {
+func calcMadSum(thisSlice []mylib2.StockEodDataHistoricalRecFmp) (float64, float64, float64) {
 	var madSum float64
 	var rise, run, slope float64
 	var dayZeroPrice float64
@@ -187,3 +231,108 @@ func calcMadSum(thisSlice []mylib2.StockEodDataHistoricalRecFmp, period int) (fl
 	stdDev := stat.StdDev(returns, nil)
 	return madSum / float64(len(thisSlice)), slope, stdDev
 }
+
+// CalculateMFI calculates the Money Flow Index for a stock symbol
+// symbol: stock ticker (e.g., "AAPL")
+// startDate: beginning of date range
+// endDate: end of date range
+// period: lookback period for MFI calculation (typically 14)
+func CalculateMFI(symbol string, stockData []mylib2.StockEodDataHistoricalRecFmp) ([]MFIResult, error) {
+
+	// Calculate MFI for each day
+	var results []MFIResult
+
+	for i := 1; i < len(stockData); i++ {
+
+		mfi, typicalPrice, moneyFlow := calculateMFIForDay(stockData, i, 14)
+
+		results = append(results, MFIResult{
+			Date:         stockData[i].Datadate,
+			MFI:          mfi,
+			TypicalPrice: typicalPrice,
+			MoneyFlow:    moneyFlow,
+		})
+	}
+
+	return results, nil
+}
+
+// calculateMFIForDay calculates MFI for a specific day using prior period data
+func calculateMFIForDay(data []mylib2.StockEodDataHistoricalRecFmp, currentIndex, period int) (float64, float64, float64) {
+	var positiveMoneyFlow float64
+	var negativeMoneyFlow float64
+
+	// Calculate typical price and money flow for the current day
+	currentTypicalPrice := (data[currentIndex].High + data[currentIndex].Low + data[currentIndex].Close) / 3.0
+	currentMoneyFlow := currentTypicalPrice * float64(data[currentIndex].Volum)
+
+	// Look back 'period' days
+	for j := currentIndex - period + 1; j <= currentIndex; j++ {
+		if j < 0 {
+			continue
+		}
+
+		// Calculate typical price
+		typicalPrice := (data[j].High + data[j].Low + data[j].Close) / 3.0
+		rawMoneyFlow := typicalPrice * float64(data[j].Volum)
+
+		// Compare with previous day's typical price
+		if j > 0 {
+			prevTypicalPrice := (data[j-1].High + data[j-1].Low + data[j-1].Close) / 3.0
+
+			if typicalPrice > prevTypicalPrice {
+				positiveMoneyFlow += rawMoneyFlow
+			} else if typicalPrice < prevTypicalPrice {
+				negativeMoneyFlow += rawMoneyFlow
+			}
+			// If equal, money flow is neither positive nor negative (ignored)
+		}
+	}
+
+	// Calculate Money Flow Ratio and MFI
+	var mfi float64
+	if negativeMoneyFlow == 0 {
+		// Avoid division by zero - if no negative flow, MFI is 100
+		mfi = 100.0
+	} else {
+		moneyRatio := positiveMoneyFlow / negativeMoneyFlow
+		mfi = 100.0 - (100.0 / (1.0 + moneyRatio))
+	}
+
+	return mfi, currentTypicalPrice, currentMoneyFlow
+}
+
+/*
+// GetLatestMFI returns the most recent MFI value for a symbol
+func GetLatestMFI(symbol string, period int) (float64, error) {
+	endDate := time.Now()
+	startDate := endDate.AddDate(0, 0, -1) // Just need the latest
+
+	results, err := CalculateMFI(symbol, startDate, endDate, period)
+	if err != nil {
+		return 0, err
+	}
+
+	if len(results) == 0 {
+		return 0, errors.New("no MFI data available")
+	}
+
+	return results[len(results)-1].MFI, nil
+}
+*/
+// CalculateMFISimple is a simplified version that returns just MFI values without dates
+/*
+func CalculateMFISimple(symbol string, startDate, endDate time.Time, period int) ([]float64, error) {
+	results, err := CalculateMFI(symbol, startDate, endDate, period)
+	if err != nil {
+		return nil, err
+	}
+
+	mfiValues := make([]float64, len(results))
+	for i, result := range results {
+		mfiValues[i] = result.MFI
+	}
+
+	return mfiValues, nil
+}
+*/
